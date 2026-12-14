@@ -29,6 +29,11 @@ constexpr auto kPasteTimeout = 2000ms;
 constexpr auto kPasteSettle = 300ms;
 // Longest time to wait for another application to release the clipboard.
 constexpr auto kClipboardOpenTimeout = 500ms;
+// A clipboard held by another application when the original should go back: tried again this
+// often, for this long; after that at the next hotkey.
+constexpr UINT_PTR kRestoreTimerId = 1;
+constexpr UINT kRestoreRetryIntervalMs = 250;
+constexpr auto kRestoreRetryLimit = 30s;
 
 struct BusyGuard {
     bool& flag;
@@ -92,6 +97,12 @@ TextSwitcher::TextSwitcher(HINSTANCE instance) : instance_(instance) {
 
 TextSwitcher::~TextSwitcher() {
     if (window_) {
+        if (backup_.captured()) {
+            // A single attempt that pumps no messages: the application is shutting down.
+            log::info(L"restore: one last attempt before exiting");
+            (void)restoreClipboard(0ms);
+        }
+        stopRestoreTimer();
         RemoveClipboardFormatListener(window_);
         DestroyWindow(window_);
         window_ = nullptr;
@@ -131,6 +142,11 @@ LRESULT TextSwitcher::handleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
         return 0;
     case WM_CLIPBOARDUPDATE:
         return 0;
+    case WM_TIMER:
+        if (wParam == kRestoreTimerId) {
+            onRestoreTimer();
+        }
+        return 0;
     default:
         return DefWindowProcW(window_, message, wParam, lParam);
     }
@@ -160,11 +176,13 @@ void TextSwitcher::onRenderFormat(UINT format) {
         ++targetRenders_;
         lastRelevantRender_ = Clock::now();
         log::info(L"paste: target process {} read format {}", readerProcessId, format);
+        switchLayoutNow(L"as it reads the converted text");
     } else if (readerProcessId == 0) {
         // Opened with OpenClipboard(NULL): could be anybody, including the target.
         ++unknownRenders_;
         lastRelevantRender_ = Clock::now();
         log::info(L"paste: unidentified reader read format {}", format);
+        switchLayoutNow(L"as the converted text is read");
     } else {
         // Clipboard managers, remote desktop, sync services: not the paste we wait for.
         ++foreignRenders_;
@@ -199,13 +217,29 @@ void TextSwitcher::onDestroyClipboard() {
     ownsClipboard_ = false;
     clipboardTaken_ = true;
     log::info(L"paste: clipboard taken over by process {}", processIdOf(opener));
+    if (!busy_ && backup_.captured()) {
+        // A restore was waiting for a busy clipboard; the user has copied something new since.
+        log::info(L"restore: dropped, the clipboard holds somebody else's new content");
+        forgetBackup();
+    }
 }
 
-TextSwitcher::Target TextSwitcher::captureTarget(DWORD focusedProcessId) const {
-    Target target;
-    if (focusedProcessId != 0) {
-        target.processIds.insert(focusedProcessId);
+void TextSwitcher::onRestoreTimer() {
+    if (busy_) {
+        return;  // The conversion in progress puts the backup back before anything else.
     }
+    // One attempt that pumps no messages: a hotkey must not start a conversion inside this one.
+    if (restoreClipboard(0ms) == RestoreOutcome::Done) {
+        return;
+    }
+    if (Clock::now() >= restoreDeadline_) {
+        stopRestoreTimer();
+        log::info(L"restore: the clipboard is still busy; trying again at the next hotkey");
+    }
+}
+
+TextSwitcher::Target TextSwitcher::captureTarget() const {
+    Target target;
     target.foreground = GetForegroundWindow();
     if (target.foreground) {
         DWORD foregroundProcessId = 0;
@@ -217,6 +251,7 @@ TextSwitcher::Target TextSwitcher::captureTarget(DWORD focusedProcessId) const {
         threadInfo.cbSize = sizeof(threadInfo);
         if (GetGUIThreadInfo(threadId, &threadInfo) && threadInfo.hwndFocus) {
             target.focus = threadInfo.hwndFocus;
+            target.focusedControl = threadInfo.hwndFocus;
             if (const DWORD focusProcessId = processIdOf(threadInfo.hwndFocus)) {
                 target.processIds.insert(focusProcessId);
             }
@@ -234,6 +269,25 @@ TextSwitcher::Target TextSwitcher::captureTarget(DWORD focusedProcessId) const {
     return target;
 }
 
+// Whether keyboard input still goes where it went when the hotkey was pressed: the same
+// foreground window and, as far as Windows tells, the same control in it. (Browsers and Store
+// apps keep the focus of their fields to themselves; there the window has to do.)
+bool TextSwitcher::targetHasFocus(const Target& target) const {
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground || foreground != target.foreground) {
+        log::info(L"focus: another window is in front now");
+        return false;
+    }
+    GUITHREADINFO threadInfo{};
+    threadInfo.cbSize = sizeof(threadInfo);
+    if (target.focusedControl && GetGUIThreadInfo(GetWindowThreadProcessId(foreground, nullptr), &threadInfo) &&
+        threadInfo.hwndFocus && threadInfo.hwndFocus != target.focusedControl) {
+        log::info(L"focus: another control of the window has the focus now");
+        return false;
+    }
+    return true;
+}
+
 void TextSwitcher::run() {
     if (!window_) {
         return;
@@ -247,6 +301,16 @@ void TextSwitcher::run() {
     const auto started = Clock::now();
     log::info(L"---- hotkey ----");
 
+    // The window the hotkey was pressed in, taken before anything that can wait: if the user
+    // moves elsewhere meanwhile, the conversion stops instead of following them there.
+    Target target = captureTarget();
+
+    // The original clipboard of the previous conversion, if that one could not put it back.
+    if (!restorePendingClipboard()) {
+        log::info(L"giving up: the clipboard of the previous conversion is still not restored");
+        return;
+    }
+
     refreshLayouts();
     if (converter_.layoutCount() < 2) {
         log::info(L"giving up: there is no second keyboard layout to convert to");
@@ -257,11 +321,13 @@ void TextSwitcher::run() {
     ownsClipboard_ = false;
     clipboardTaken_ = false;
     targetRenders_ = unknownRenders_ = foreignRenders_ = 0;
-    backup_ = clipboard::Snapshot();
+    pendingLayout_.reset();
 
     // 1. Find out what is selected, preferably without touching the clipboard.
     Selection selection = selection_.read();
-    const Target target = captureTarget(selection.processId);
+    if (selection.processId != 0 && selection.processId != GetCurrentProcessId()) {
+        target.processIds.insert(selection.processId);
+    }
     targetProcessIds_ = target.processIds;
     const std::optional<LayoutIndex> activeLayout = indexOf(target.layout);
     if (activeLayout) {
@@ -282,87 +348,120 @@ void TextSwitcher::run() {
     };
 
     std::wstring text;
-    bool clipboardHoldsSelection = false;  // Ctrl+C replaced the user's clipboard content.
-    HWND ownerAfterCopy = nullptr;         // Who owned the clipboard right after that copy.
+    bool wordSelected = false;  // Nothing was selected; we selected the word before the caret.
     if (selection.status == Selection::Status::Text) {
         text = std::move(selection.text);
     } else if (selection.status == Selection::Status::Empty && selection.emptyIsTrusted) {
-        log::info(L"nothing is selected; done in {} ms", millisecondsSince(started));
-        return;
+        // 2. Nothing is selected: the word just typed before the caret, as if it were selected.
+        if (!targetHasFocus(target)) {
+            log::info(L"giving up: the focus moved elsewhere");
+            return;
+        }
+        std::optional<std::wstring> word = selection_.selectWordBeforeCaret();
+        if (!word) {
+            log::info(L"nothing to convert: no selection and no word before the caret; done in {} ms",
+                      millisecondsSince(started));
+            return;
+        }
+        text = std::move(*word);
+        wordSelected = true;
     } else {
-        // 2. Fall back to Ctrl+C. Back the clipboard up first: the copy will overwrite it.
+        // 3. Fall back to Ctrl+C. Back the clipboard up first: the copy will overwrite it.
         if (!backup_.capture(window_, kClipboardOpenTimeout)) {
             log::info(L"giving up: the clipboard is not available");
             return;
         }
         releaseModifiersOnce();
-        CopyResult copied = copySelectionWithCtrlC();
+        CopyResult copied = copySelectionWithCtrlC(target);
         switch (copied.outcome) {
         case CopyResult::Outcome::ClipboardUnavailable:
+            forgetBackup();
             log::info(L"giving up: the clipboard is not available");
+            return;
+        case CopyResult::Outcome::FocusMoved:
+            log::info(L"giving up: the focus moved elsewhere; restoring the clipboard");
+            finishClipboard();
             return;
         case CopyResult::Outcome::NothingCopied:
             log::info(L"Ctrl+C changed nothing: nothing is selected; restoring the clipboard");
-            restoreClipboard(window_);
+            finishClipboard();
             return;
         case CopyResult::Outcome::Copied:
             break;
         }
-        clipboardHoldsSelection = true;
-        ownerAfterCopy = copied.owner;
         if (copied.text.empty()) {
             log::info(L"Ctrl+C put no text on the clipboard; restoring it");
-            restoreClipboard(ownerAfterCopy);
+            finishClipboard();
             return;
         }
         text = std::move(copied.text);
         log::info(L"selection via Ctrl+C: {} character(s)", text.size());
     }
 
-    // 3. Convert.
+    // 4. Convert.
     const Conversion conversion = converter_.convert(text, activeLayout);
     if (!conversion.changed) {
         log::info(L"the selection has nothing to convert");
-        if (clipboardHoldsSelection) {
-            restoreClipboard(ownerAfterCopy);
+        if (wordSelected) {
+            selection_.restoreCaret();
         }
+        finishClipboard();
         return;
     }
 
-    // 4. Publish the converted text and paste it.
+    // 5. Publish the converted text and paste it.
     if (!backup_.captured() && !backup_.capture(window_, kClipboardOpenTimeout)) {
         log::info(L"giving up: the clipboard is not available");
-        return;
-    }
-    switch (publish(conversion.text)) {
-    case PublishResult::NotTouched:
-        if (clipboardHoldsSelection) {
-            restoreClipboard(ownerAfterCopy);
+        if (wordSelected) {
+            selection_.restoreCaret();
         }
         return;
-    case PublishResult::Emptied:
-        restoreClipboard(nullptr);
+    }
+    const PublishResult published = publish(conversion.text);
+    if (published != PublishResult::Published) {
+        if (wordSelected) {
+            selection_.restoreCaret();
+        }
+        finishClipboard();
         return;
-    case PublishResult::Published:
-        break;
     }
     releaseModifiersOnce();
+    if (!targetHasFocus(target)) {
+        log::info(L"giving up: the focus moved elsewhere; nothing is pasted");
+        if (wordSelected) {
+            selection_.restoreCaret();
+        }
+        finishClipboard();
+        return;
+    }
+    if (switchLayout_ && conversion.lastTarget) {
+        // 6. Continue typing in the layout the text now belongs to: switched the moment the
+        // target reads the text, so the keys pressed right after the paste are typed in it.
+        pendingLayout_ = PendingLayout{.window = target.focus ? target.focus : target.foreground,
+                                       .layout = *conversion.lastTarget};
+    }
     if (!input::sendCtrlChord('V')) {
         log::info(L"cannot send Ctrl+V");
     }
     waitForPaste();
-
-    // 5. Give the user's clipboard back.
-    restoreClipboard(window_);
-
-    // 6. Continue typing in the layout the text now belongs to.
-    if (switchLayout_ && conversion.lastTarget) {
-        switchKeyboardLayout(target, *conversion.lastTarget);
+    if (targetRenders_ + unknownRenders_ + foreignRenders_ > 0) {
+        // The target may have read it after another program did, which Windows does not tell.
+        switchLayoutNow(L"after waiting for the paste");
+    } else {
+        // Nothing was pasted: the text and the layout stay as they were.
+        pendingLayout_.reset();
+        if (wordSelected) {
+            log::info(L"paste: nobody read the converted text; the caret goes back");
+            selection_.restoreCaret();
+        }
     }
+
+    // 7. Give the user's clipboard back.
+    finishClipboard();
     log::info(L"done in {} ms", millisecondsSince(started));
 }
 
-TextSwitcher::CopyResult TextSwitcher::copySelectionWithCtrlC() {
+TextSwitcher::CopyResult TextSwitcher::copySelectionWithCtrlC(const Target& target) {
     CopyResult result;
 
     // Start from an empty clipboard that we own. Then the only way the sequence number can
@@ -378,8 +477,15 @@ TextSwitcher::CopyResult TextSwitcher::copySelectionWithCtrlC() {
             log::info(L"copy: EmptyClipboard failed (error {})", GetLastError());
             return result;
         }
+        content_ = clipboard::Content{.owner = window_};
     }
     result.outcome = CopyResult::Outcome::NothingCopied;
+
+    // The last moment to notice that the user went elsewhere: Ctrl+C would copy there.
+    if (!targetHasFocus(target)) {
+        result.outcome = CopyResult::Outcome::FocusMoved;
+        return result;
+    }
 
     const DWORD sequenceBefore = GetClipboardSequenceNumber();
     const auto sent = Clock::now();
@@ -410,9 +516,15 @@ TextSwitcher::CopyResult TextSwitcher::copySelectionWithCtrlC() {
     }
     log::info(L"copy: the clipboard changed {} ms after Ctrl+C", reactionTime);
 
+    // The copy is the application's content now. The original goes back over exactly this
+    // version of it; a copy the user makes after this one is left alone.
     result.outcome = CopyResult::Outcome::Copied;
-    result.owner = GetClipboardOwner();
-    result.text = clipboard::readUnicodeText(window_, kClipboardOpenTimeout).value_or(std::wstring());
+    if (std::optional<clipboard::Text> copied = clipboard::readUnicodeText(window_, kClipboardOpenTimeout)) {
+        content_ = clipboard::Content{.sequence = copied->sequence};
+        result.text = std::move(copied->text);
+    } else {
+        content_ = clipboard::Content{.sequence = GetClipboardSequenceNumber()};
+    }
     return result;
 }
 
@@ -426,6 +538,7 @@ TextSwitcher::PublishResult TextSwitcher::publish(const std::wstring& text) {
         log::info(L"paste: EmptyClipboard failed (error {})", GetLastError());
         return PublishResult::NotTouched;
     }
+    content_ = clipboard::Content{.owner = window_};
 
     published_ = text;
     ownsClipboard_ = true;
@@ -463,21 +576,88 @@ void TextSwitcher::waitForPaste() {
               clipboardTaken_ ? L"; clipboard taken over" : L"");
 }
 
-void TextSwitcher::restoreClipboard(HWND requiredOwner) {
-    if (clipboardTaken_) {
-        log::info(L"restore: skipped, the clipboard holds somebody else's new content");
-        backup_ = clipboard::Snapshot();
-        published_.clear();
-        ownsClipboard_ = false;
+// Switches the keyboard layout of the target once per conversion: at the target's first read
+// of the converted text or, when it never reads it, after the wait for the paste.
+void TextSwitcher::switchLayoutNow(std::wstring_view moment) {
+    if (!pendingLayout_) {
         return;
     }
-    if (backup_.restore(window_, requiredOwner, kClipboardOpenTimeout)) {
-        backup_ = clipboard::Snapshot();
-        published_.clear();
-        ownsClipboard_ = false;
-    } else if (ownsClipboard_) {
-        // Keep serving the converted text; the next conversion replaces it anyway.
-        log::info(L"restore: failed, the converted text stays on the clipboard");
+    const PendingLayout pending = *pendingLayout_;
+    pendingLayout_.reset();
+    if (!pending.window || pending.layout >= layouts_.size()) {
+        return;
+    }
+    const keyboard::InstalledLayout& wanted = layouts_[pending.layout];
+    if (GetKeyboardLayout(GetWindowThreadProcessId(pending.window, nullptr)) == wanted.handle) {
+        return;
+    }
+    // A posted message: the target handles it before the keys typed meanwhile, which wait in
+    // its input queue, so those come out in the new layout already.
+    PostMessageW(pending.window, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(wanted.handle));
+    log::info(L"layout: asked the target to switch to {} {}", wanted.name, moment);
+}
+
+void TextSwitcher::finishClipboard() {
+    if (restoreClipboard(kClipboardOpenTimeout) == RestoreOutcome::Done) {
+        return;
+    }
+    log::info(L"restore: the clipboard is busy; trying again every {} ms{}", kRestoreRetryIntervalMs,
+              ownsClipboard_ ? L" (meanwhile it holds the converted text)" : L"");
+    startRestoreTimer();
+}
+
+bool TextSwitcher::restorePendingClipboard() {
+    if (!backup_.captured()) {
+        return true;
+    }
+    log::info(L"restore: first the clipboard the previous conversion could not give back");
+    if (restoreClipboard(kClipboardOpenTimeout) == RestoreOutcome::Done) {
+        return true;
+    }
+    startRestoreTimer();
+    return false;
+}
+
+TextSwitcher::RestoreOutcome TextSwitcher::restoreClipboard(std::chrono::milliseconds timeout) {
+    if (!backup_.captured() || !content_) {
+        // Nothing was backed up, or the conversion never touched the clipboard: it still holds
+        // the user's own content.
+        forgetBackup();
+        return RestoreOutcome::Done;
+    }
+    switch (backup_.restore(window_, *content_, timeout)) {
+    case clipboard::RestoreResult::Restored:
+        forgetBackup();
+        return RestoreOutcome::Done;
+    case clipboard::RestoreResult::Replaced:
+        log::info(L"restore: skipped, the clipboard holds somebody else's new content");
+        forgetBackup();
+        return RestoreOutcome::Done;
+    case clipboard::RestoreResult::Busy:
+        break;
+    }
+    return RestoreOutcome::Busy;
+}
+
+void TextSwitcher::forgetBackup() {
+    backup_ = clipboard::Snapshot();
+    content_.reset();
+    published_.clear();
+    ownsClipboard_ = false;
+    stopRestoreTimer();
+}
+
+void TextSwitcher::startRestoreTimer() {
+    restoreDeadline_ = Clock::now() + kRestoreRetryLimit;
+    if (!restoreTimer_) {
+        restoreTimer_ = SetTimer(window_, kRestoreTimerId, kRestoreRetryIntervalMs, nullptr) != 0;
+    }
+}
+
+void TextSwitcher::stopRestoreTimer() {
+    if (restoreTimer_) {
+        KillTimer(window_, kRestoreTimerId);
+        restoreTimer_ = false;
     }
 }
 
@@ -518,20 +698,6 @@ std::optional<LayoutIndex> TextSwitcher::indexOf(HKL layout) const {
         }
     }
     return std::nullopt;
-}
-
-void TextSwitcher::switchKeyboardLayout(const Target& target, LayoutIndex layout) const {
-    const HWND window = target.focus ? target.focus : target.foreground;
-    if (!window || layout >= layouts_.size()) {
-        return;
-    }
-    const keyboard::InstalledLayout& wanted = layouts_[layout];
-    const DWORD threadId = GetWindowThreadProcessId(window, nullptr);
-    if (GetKeyboardLayout(threadId) == wanted.handle) {
-        return;
-    }
-    PostMessageW(window, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(wanted.handle));
-    log::info(L"layout: asked the target to switch to {}", wanted.name);
 }
 
 }  // namespace kurva

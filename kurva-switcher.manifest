@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Merged into the manifest the linker produces (which also names the common controls 6).
+
+     Per-monitor DPI awareness, version 2 where Windows has it (Windows 10 1703 and later): menus,
+     message boxes and dialogs are drawn at the scale of the monitor they appear on, and a dialog
+     moved to a monitor with another scale is laid out again for it. Windows 8.1 and the first
+     Windows 10 releases take the line above it, per-monitor version 1. -->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>

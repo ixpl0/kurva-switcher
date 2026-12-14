@@ -60,6 +60,9 @@ const wchar_t* problem(const State& state) {
     if (!request.other.empty() && hotkey == request.other) {
         return L"This combination is already the other hotkey. Choose a different one.";
     }
+    if (hotkey.isClipboardShortcut()) {
+        return L"kurva-switcher presses Ctrl+C and Ctrl+V itself to copy and paste. Choose a different combination.";
+    }
     if (!(hotkey.modifiers & (MOD_CONTROL | MOD_ALT | MOD_WIN)) && !isSpareKey(hotkey.virtualKey)) {
         return L"On its own this key is needed for ordinary typing. Add Ctrl or Alt to the combination.";
     }

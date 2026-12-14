@@ -17,6 +17,12 @@ struct Hotkey {
 
     [[nodiscard]] bool empty() const noexcept { return virtualKey == 0; }
 
+    // Ctrl+C or Ctrl+V: the program presses these itself to copy and paste, and as its own
+    // hotkey they would start a conversion instead.
+    [[nodiscard]] bool isClipboardShortcut() const noexcept {
+        return modifiers == MOD_CONTROL && (virtualKey == 'C' || virtualKey == 'V');
+    }
+
     // The same combination as far as RegisterHotKey is concerned; the extended-key bit is cosmetic.
     [[nodiscard]] bool operator==(const Hotkey& other) const noexcept {
         return modifiers == other.modifiers && virtualKey == other.virtualKey;

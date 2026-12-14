@@ -140,6 +140,11 @@
     </ResourceCompile>
   </ItemGroup>
   <ItemGroup>
+    <Manifest Include="kurva-switcher.manifest">
+      <Filter>Resource Files</Filter>
+    </Manifest>
+  </ItemGroup>
+  <ItemGroup>
     <None Include="README.md" />
     <None Include=".github\workflows\build.yml" />
     <None Include="tests\LayoutConverterTest.cpp">

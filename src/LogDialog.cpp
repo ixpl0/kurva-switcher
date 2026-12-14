@@ -28,12 +28,14 @@ constexpr UINT kCopiedFlashMs = 1500;
 struct State {
     HFONT font = nullptr;
     unsigned long long seen = 0;  // log::Recent::total at the last refresh.
-    // The template's spacing in pixels, for the layout after a resize.
+    // The template's spacing in pixels at `dpi`, for the layout after a resize.
+    UINT dpi = 0;
     int margin = 0;
     int gap = 0;
     SIZE button{};
     int hintHeight = 0;
-    POINT minimumSize{};
+    // The initial size of the window, the smallest it may get, at 96 DPI (100 %).
+    POINT minimumSize96{};
 };
 
 std::wstring joined(const std::vector<std::wstring>& lines, size_t first) {
@@ -99,7 +101,9 @@ void copyAll(HWND dialog) {
     SetTimer(dialog, kCopiedTimer, kCopiedFlashMs, nullptr);
 }
 
+// The spacing of the template in pixels, for the dialog's current font and so its DPI.
 void measure(HWND dialog, State& state) {
+    state.dpi = dialogs::dpiOf(dialog);
     RECT units{0, 0, 8, 14};  // Margin and button height, in dialog units.
     MapDialogRect(dialog, &units);
     state.margin = units.right;
@@ -111,9 +115,19 @@ void measure(HWND dialog, State& state) {
     RECT gap{0, 0, 4, 4};
     MapDialogRect(dialog, &gap);
     state.gap = gap.right;
-    RECT window{};
-    GetWindowRect(dialog, &window);
-    state.minimumSize = POINT{window.right - window.left, window.bottom - window.top};
+}
+
+// The log in a fixed-width face, at the size of the dialog's font.
+void applyFont(HWND dialog, State& state) {
+    const HFONT font = dialogs::deriveFont(dialog, 100, false, L"Consolas");
+    if (!font) {
+        return;
+    }
+    SendDlgItemMessageW(dialog, IDC_LOG_TEXT, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    if (state.font) {
+        DeleteObject(state.font);
+    }
+    state.font = font;
 }
 
 // The buttons sit bottom right, the hint bottom left, the log fills the rest.
@@ -139,6 +153,14 @@ void layout(HWND dialog, const State& state) {
                  SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+// The dialog moved to a monitor with another scale and Windows has laid it out for that, giving
+// every control the dialog's font: the spacing and the log's own font follow.
+void followDpi(HWND dialog, State& state) {
+    measure(dialog, state);
+    applyFont(dialog, state);
+    layout(dialog, state);
+}
+
 INT_PTR CALLBACK dialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
     if (const auto handled = darkmode::dialogMessage(dialog, message, wParam, lParam)) {
         return *handled;
@@ -149,15 +171,19 @@ INT_PTR CALLBACK dialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
         state = reinterpret_cast<State*>(lParam);
         measure(dialog, *state);
-        const HWND edit = GetDlgItem(dialog, IDC_LOG_TEXT);
-        state->font = dialogs::deriveFont(dialog, 100, false, L"Consolas");
-        if (state->font) {
-            SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), TRUE);
-        }
-        SendMessageW(edit, EM_SETLIMITTEXT, 0, 0);  // 0: as much as an edit control can hold.
+        RECT window{};
+        GetWindowRect(dialog, &window);
+        const auto dpi = static_cast<int>(state->dpi);
+        state->minimumSize96 = POINT{MulDiv(window.right - window.left, USER_DEFAULT_SCREEN_DPI, dpi),
+                                     MulDiv(window.bottom - window.top, USER_DEFAULT_SCREEN_DPI, dpi)};
+        applyFont(dialog, *state);
+        SendDlgItemMessageW(dialog, IDC_LOG_TEXT, EM_SETLIMITTEXT, 0, 0);  // 0: as much as an edit control can hold.
         refresh(dialog, *state);
         SetTimer(dialog, kRefreshTimer, kRefreshIntervalMs, nullptr);
         dialogs::centerOnMouseMonitor(dialog);
+        if (dialogs::dpiOf(dialog) != state->dpi) {
+            followDpi(dialog, *state);  // Centering took it to a monitor with another scale.
+        }
         dialogs::registerOpen(dialog);
         ShowWindow(dialog, SW_SHOW);
         SetForegroundWindow(dialog);
@@ -172,7 +198,22 @@ INT_PTR CALLBACK dialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
 
     case WM_GETMINMAXINFO:
         if (state) {
-            reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize = state->minimumSize;
+            // At the DPI the window has right now: while it moves to a monitor with another
+            // scale, Windows asks before the dialog has heard of the change.
+            const auto dpi = static_cast<int>(dialogs::dpiOf(dialog));
+            reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize =
+                POINT{MulDiv(state->minimumSize96.x, dpi, USER_DEFAULT_SCREEN_DPI),
+                      MulDiv(state->minimumSize96.y, dpi, USER_DEFAULT_SCREEN_DPI)};
+        }
+        return TRUE;
+
+    case WM_DPICHANGED:
+        PostMessageW(dialog, dialogs::kAfterDpiChange, 0, 0);
+        return FALSE;  // Windows lays the dialog and its controls out for the new DPI itself.
+
+    case dialogs::kAfterDpiChange:
+        if (state) {
+            followDpi(dialog, *state);
         }
         return TRUE;
 

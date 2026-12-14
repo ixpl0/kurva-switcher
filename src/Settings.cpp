@@ -146,6 +146,11 @@ std::optional<Hotkey> readHotkey(size_t slot) {
     const std::optional<Hotkey> parsed = Hotkey::parse(*text);
     if (!parsed) {
         log::info(L"settings: {}=\"{}\" is not a hotkey", kHotkeyKeys[slot], *text);
+    } else if (parsed->isClipboardShortcut()) {
+        // The ini file was edited by hand: the program presses this combination itself.
+        log::info(L"settings: {}=\"{}\" is the copy or paste shortcut kurva-switcher presses itself; ignored",
+                  kHotkeyKeys[slot], *text);
+        return Hotkey{};
     }
     return parsed;
 }

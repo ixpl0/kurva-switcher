@@ -67,9 +67,15 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>comctl32.lib;uiautomationcore.lib;uxtheme.lib;dwmapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <!-- 0x800, LOAD_LIBRARY_SEARCH_SYSTEM32: Windows looks for the DLLs the executable imports
+           (dwmapi.dll, uxtheme.dll...) in System32 only, never in the folder of the executable,
+           where anybody who can put a file next to a downloaded program could plant one. -->
+      <AdditionalOptions>/DEPENDENTLOADFLAG:0x800 %(AdditionalOptions)</AdditionalOptions>
     </Link>
     <Manifest>
-      <EnableDpiAwareness>PerMonitorHighDPIAware</EnableDpiAwareness>
+      <!-- The DPI awareness comes from kurva-switcher.manifest: per-monitor v2, which this
+           setting cannot express. -->
+      <EnableDpiAwareness>false</EnableDpiAwareness>
     </Manifest>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
@@ -146,6 +152,9 @@
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="Resource.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <Manifest Include="kurva-switcher.manifest" />
   </ItemGroup>
   <ItemGroup>
     <None Include="README.md" />

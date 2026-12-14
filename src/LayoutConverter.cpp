@@ -11,7 +11,33 @@ bool contains(const std::vector<LayoutIndex>& list, LayoutIndex value) {
     return std::find(list.begin(), list.end(), value) != list.end();
 }
 
+bool isLineBreak(wchar_t ch) {
+    return ch == L'\r' || ch == L'\n' || ch == L'\v' || ch == L'\f' || ch == 0x0085 || ch == 0x2028 || ch == 0x2029;
+}
+
+// Spaces between words, including the no-break and the typographic ones. U+FFFC stands for an
+// embedded object (a picture in a document) and separates words too.
+bool isSpace(wchar_t ch) {
+    return ch == L' ' || ch == L'\t' || ch == 0x00A0 || ch == 0x1680 || (ch >= 0x2000 && ch <= 0x200B) ||
+           ch == 0x202F || ch == 0x205F || ch == 0x3000 || ch == 0xFFFC;
+}
+
 }  // namespace
+
+size_t lastWordLength(std::wstring_view textBeforeCaret, bool complete) {
+    size_t end = textBeforeCaret.size();
+    while (end > 0 && isSpace(textBeforeCaret[end - 1])) {
+        --end;
+    }
+    size_t start = end;
+    while (start > 0 && !isSpace(textBeforeCaret[start - 1]) && !isLineBreak(textBeforeCaret[start - 1])) {
+        --start;
+    }
+    if (start == end || (start == 0 && !complete)) {
+        return 0;
+    }
+    return textBeforeCaret.size() - start;
+}
 
 LayoutConverter::LayoutConverter(std::vector<LayoutChars> layouts) {
     const size_t layoutCount = layouts.size();

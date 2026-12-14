@@ -35,15 +35,45 @@ void centerOnMouseMonitor(HWND dialog) {
     GetCursorPos(&cursor);
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
-    RECT window{};
-    if (!GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor) ||
-        !GetWindowRect(dialog, &window)) {
+    if (!GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor)) {
         return;
     }
     const RECT& work = monitor.rcWork;
-    const LONG x = work.left + ((work.right - work.left) - (window.right - window.left)) / 2;
-    const LONG y = work.top + ((work.bottom - work.top) - (window.bottom - window.top)) / 2;
-    SetWindowPos(dialog, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    // Twice: on a monitor with another scale the dialog is resized the moment it gets there,
+    // and only then is the size to center known.
+    for (int pass = 0; pass < 2; ++pass) {
+        RECT window{};
+        if (!GetWindowRect(dialog, &window)) {
+            return;
+        }
+        const LONG x = work.left + ((work.right - work.left) - (window.right - window.left)) / 2;
+        const LONG y = work.top + ((work.bottom - work.top) - (window.bottom - window.top)) / 2;
+        SetWindowPos(dialog, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+UINT dpiOf(HWND window) {
+    using GetDpiForWindowFunction = UINT(WINAPI*)(HWND);
+    static const auto getDpiForWindow = reinterpret_cast<GetDpiForWindowFunction>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    if (getDpiForWindow) {
+        if (const UINT dpi = getDpiForWindow(window)) {
+            return dpi;
+        }
+    }
+    const HDC screen = GetDC(nullptr);
+    const int dpi = screen ? GetDeviceCaps(screen, LOGPIXELSX) : 0;
+    if (screen) {
+        ReleaseDC(nullptr, screen);
+    }
+    return dpi > 0 ? static_cast<UINT>(dpi) : USER_DEFAULT_SCREEN_DPI;
+}
+
+int systemMetricFor(int index, UINT dpi) {
+    using GetSystemMetricsForDpiFunction = int(WINAPI*)(int, UINT);
+    static const auto getSystemMetricsForDpi = reinterpret_cast<GetSystemMetricsForDpiFunction>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetSystemMetricsForDpi"));
+    return getSystemMetricsForDpi ? getSystemMetricsForDpi(index, dpi) : GetSystemMetrics(index);
 }
 
 HFONT deriveFont(HWND dialog, int percent, bool bold, const wchar_t* face) {

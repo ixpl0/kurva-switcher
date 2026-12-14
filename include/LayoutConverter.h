@@ -72,4 +72,12 @@ private:
     std::vector<std::unordered_map<wchar_t, size_t>> slotOf_;
 };
 
+// What a conversion with nothing selected retypes, given the text up to the caret: how many
+// characters at its end. That is the last word - a run of anything but spaces and line breaks,
+// so punctuation typed on letter keys (`k.,jdm`) belongs to it - with the spaces after it. 0
+// when there is no word between the caret and the start of its line. `complete` tells whether
+// the text starts at the beginning of the document; when it does not, a word that reaches the
+// start of the text may go on before it and gives 0 as well.
+[[nodiscard]] size_t lastWordLength(std::wstring_view textBeforeCaret, bool complete);
+
 }  // namespace kurva

@@ -53,6 +53,12 @@ constexpr int kFirstHotkeyId = 1;
 constexpr UINT_PTR kRetryTimerId = 1;
 constexpr UINT kRetryIntervalMs = 3000;
 
+// Right after logon the taskbar may not take the tray icon yet; it is offered again this often,
+// this many times (TaskbarCreated covers a taskbar that comes up later still).
+constexpr UINT_PTR kTrayRetryTimerId = 2;
+constexpr UINT kTrayRetryIntervalMs = 2000;
+constexpr int kTrayRetryLimit = 30;
+
 UINT checkMark(bool checked) {
     return checked ? static_cast<UINT>(MF_CHECKED) : static_cast<UINT>(MF_UNCHECKED);
 }
@@ -89,6 +95,8 @@ private:
     bool registerHotkey(size_t slot, bool quiet) const;
     void unregisterHotkeys();
     void retryHotkeys();
+    void retryTrayIcon();
+    void stopTrayRetries();
     void announceConflict(const std::vector<std::wstring>& failed);
     void welcome();
     [[nodiscard]] std::wstring status() const;
@@ -108,6 +116,7 @@ private:
     std::array<Hotkey, settings::kHotkeySlots> hotkeys_{};
     std::array<bool, settings::kHotkeySlots> registered_{};
     bool retrying_ = false;  // The retry timer is running.
+    int trayRetries_ = 0;    // Attempts left to add the tray icon; 0 when it is there.
     std::optional<TrayIcon> tray_;
     std::optional<TextSwitcher> switcher_;
 };
@@ -151,7 +160,9 @@ bool App::initialize() {
 
     tray_.emplace(instance_, window_, WM_TRAYICON);
     tray_->setDisabled(!enabled_);
-    tray_->add();
+    if (!tray_->add() && SetTimer(window_, kTrayRetryTimerId, kTrayRetryIntervalMs, nullptr) != 0) {
+        trayRetries_ = kTrayRetryLimit;
+    }
 
     const bool firstStart = !settings::welcomeShown();
     std::vector<std::wstring> failed;
@@ -200,6 +211,12 @@ bool App::createWindow() {
     }
     window_ = created;
     taskbarCreatedMessage_ = RegisterWindowMessageW(L"TaskbarCreated");
+    // A copy started as administrator gets no messages from Explorer, which runs with the user's
+    // rights, unless it lets them in: the broadcast after Explorer restarts and the icon's clicks.
+    if (taskbarCreatedMessage_ != 0) {
+        ChangeWindowMessageFilterEx(window_, taskbarCreatedMessage_, MSGFLT_ALLOW, nullptr);
+    }
+    ChangeWindowMessageFilterEx(window_, WM_TRAYICON, MSGFLT_ALLOW, nullptr);
     return true;
 }
 
@@ -275,6 +292,24 @@ void App::retryHotkeys() {
         KillTimer(window_, kRetryTimerId);
         retrying_ = false;
     }
+}
+
+// Timer: the taskbar did not take the icon at startup.
+void App::retryTrayIcon() {
+    if (tray_->add()) {
+        log::info(L"tray: the icon is there now");
+        stopTrayRetries();
+        return;
+    }
+    if (--trayRetries_ <= 0) {
+        log::info(L"tray: giving up adding the icon; it comes back when Explorer restarts");
+        stopTrayRetries();
+    }
+}
+
+void App::stopTrayRetries() {
+    KillTimer(window_, kTrayRetryTimerId);
+    trayRetries_ = 0;
 }
 
 void App::announceConflict(const std::vector<std::wstring>& failed) {
@@ -509,10 +544,15 @@ LRESULT App::handleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_TIMER:
         if (wParam == kRetryTimerId) {
             retryHotkeys();
+        } else if (wParam == kTrayRetryTimerId) {
+            retryTrayIcon();
         }
         return 0;
 
     case WM_TRAYICON:
+        if (switcher_ && switcher_->busy()) {
+            return 0;  // A conversion is under way; the menu would take the focus from its window.
+        }
         switch (LOWORD(lParam)) {
         case WM_CONTEXTMENU:
         case NIN_SELECT:
@@ -543,7 +583,9 @@ LRESULT App::handleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
 
     default:
         if (message == taskbarCreatedMessage_ && taskbarCreatedMessage_ != 0) {
-            tray_->add();  // Explorer restarted and lost our icon.
+            if (tray_->add()) {  // Explorer restarted and lost our icon.
+                stopTrayRetries();
+            }
             return 0;
         }
         return DefWindowProcW(window_, message, wParam, lParam);
@@ -562,7 +604,12 @@ struct ComScope {
 
 }  // namespace
 
-int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
+int WINAPI WinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPSTR, _In_ int) {
+    // DLLs loaded from now on come from System32 only, never from the folder of the executable:
+    // a portable program often sits in Downloads, where a planted DLL would otherwise be picked
+    // up. (/DEPENDENTLOADFLAG in the project does the same for the DLLs loaded before this line.)
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
     const HANDLE singleInstance = CreateMutexW(nullptr, TRUE, kMutexName);
     if (singleInstance && GetLastError() == ERROR_ALREADY_EXISTS) {
         MessageBoxW(nullptr, L"kurva-switcher is already running. Look for its icon in the system tray.",

@@ -57,6 +57,10 @@ const HistoryFormats& historyFormats() {
 }  // namespace
 
 Lock::Lock(HWND owner, std::chrono::milliseconds timeout) {
+    if (timeout <= 0ms) {
+        open_ = OpenClipboard(owner) != FALSE;
+        return;
+    }
     open_ = MessagePump::waitUntil([owner] { return OpenClipboard(owner) != FALSE; }, timeout, 2ms);
 }
 
@@ -124,31 +128,32 @@ void addHistoryOptOut() {
     }
 }
 
-std::optional<std::wstring> readUnicodeText(HWND owner, std::chrono::milliseconds timeout) {
+std::optional<Text> readUnicodeText(HWND owner, std::chrono::milliseconds timeout) {
     const Lock lock(owner, timeout);
     if (!lock.isOpen()) {
         log::info(L"clipboard: cannot open it for reading");
         return std::nullopt;
     }
+    Text result{.sequence = GetClipboardSequenceNumber()};
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) {
-        return std::nullopt;
+        return result;
     }
     const HANDLE handle = GetClipboardData(CF_UNICODETEXT);
     if (!handle) {
-        return std::nullopt;
+        return result;
     }
     const auto* chars = static_cast<const wchar_t*>(GlobalLock(handle));
     if (!chars) {
-        return std::nullopt;
+        return result;
     }
     const size_t maxChars = GlobalSize(handle) / sizeof(wchar_t);
     size_t length = 0;
     while (length < maxChars && chars[length] != L'\0') {
         ++length;
     }
-    std::wstring text(chars, length);
+    result.text.assign(chars, length);
     GlobalUnlock(handle);
-    return text;
+    return result;
 }
 
 Snapshot::~Snapshot() {
@@ -223,19 +228,25 @@ bool Snapshot::capture(HWND owner, std::chrono::milliseconds timeout) {
     return true;
 }
 
-bool Snapshot::restore(HWND owner, HWND requiredOwner, std::chrono::milliseconds timeout) {
+bool Content::isCurrent() const {
+    if (owner) {
+        return GetClipboardOwner() == owner;
+    }
+    return GetClipboardSequenceNumber() == sequence;
+}
+
+RestoreResult Snapshot::restore(HWND owner, const Content& content, std::chrono::milliseconds timeout) {
     const Lock lock(owner, timeout);
     if (!lock.isOpen()) {
-        log::info(L"clipboard: cannot open it to restore the snapshot");
-        return false;
+        return RestoreResult::Busy;  // Not logged: the caller may retry often.
     }
-    if (requiredOwner && GetClipboardOwner() != requiredOwner) {
-        log::info(L"clipboard: owned by somebody else now, leaving it alone");
-        return false;
+    if (!content.isCurrent()) {
+        log::info(L"clipboard: it holds new content now, leaving it alone");
+        return RestoreResult::Replaced;
     }
     if (!EmptyClipboard()) {
         log::info(L"clipboard: EmptyClipboard failed (error {})", GetLastError());
-        return false;
+        return RestoreResult::Busy;
     }
 
     bool complete = true;
@@ -256,7 +267,8 @@ bool Snapshot::restore(HWND owner, HWND requiredOwner, std::chrono::milliseconds
     }
 
     log::info(L"clipboard: snapshot restored{}", complete ? L"" : L" (some formats failed)");
-    return true;
+    release();
+    return RestoreResult::Restored;
 }
 
 void Snapshot::freeHandle(Entry& entry) noexcept {

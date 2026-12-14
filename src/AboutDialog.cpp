@@ -23,6 +23,7 @@ constexpr wchar_t kRepositoryUrl[] = L"https://github.com/ixpl0/kurva-switcher";
 
 struct State {
     HINSTANCE instance = nullptr;
+    UINT dpi = 0;  // What the icon and the title font were made for.
     HICON icon = nullptr;
     HFONT titleFont = nullptr;
 };
@@ -74,14 +75,34 @@ int largestFrameUpTo(HINSTANCE instance, int wanted) {
     return best;
 }
 
-HICON loadLargeIcon(HINSTANCE instance) {
-    // Twice the tray icon: 64 px at 100 % scaling.
-    const int wanted = GetSystemMetrics(SM_CXICON) * 2;
+HICON loadLargeIcon(HINSTANCE instance, UINT dpi) {
+    // Twice a desktop icon: 64 px at 100 % scaling.
+    const int wanted = dialogs::systemMetricFor(SM_CXICON, dpi) * 2;
     int size = largestFrameUpTo(instance, wanted);
     if (size == 0) {
         size = wanted;
     }
     return static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_ICON1), IMAGE_ICON, size, size, 0));
+}
+
+// The icon and the title in the sizes for the monitor the dialog is on. On a monitor with another
+// scale Windows lays the dialog out anew and gives every control the dialog's font, the title too.
+void followDpi(HWND dialog, State& state) {
+    state.dpi = dialogs::dpiOf(dialog);
+    if (const HICON icon = loadLargeIcon(state.instance, state.dpi)) {
+        SendDlgItemMessageW(dialog, IDC_ABOUT_ICON, STM_SETICON, reinterpret_cast<WPARAM>(icon), 0);
+        if (state.icon) {
+            DestroyIcon(state.icon);
+        }
+        state.icon = icon;
+    }
+    if (const HFONT font = dialogs::deriveFont(dialog, 170, true, nullptr)) {
+        SendDlgItemMessageW(dialog, IDC_ABOUT_NAME, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        if (state.titleFont) {
+            DeleteObject(state.titleFont);
+        }
+        state.titleFont = font;
+    }
 }
 
 void open(const wchar_t* what, const wchar_t* parameters = nullptr) {
@@ -105,17 +126,13 @@ INT_PTR CALLBACK dialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
     case WM_INITDIALOG: {
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
         state = reinterpret_cast<State*>(lParam);
-        state->icon = loadLargeIcon(state->instance);
-        if (state->icon) {
-            SendDlgItemMessageW(dialog, IDC_ABOUT_ICON, STM_SETICON, reinterpret_cast<WPARAM>(state->icon), 0);
-        }
-        state->titleFont = dialogs::deriveFont(dialog, 170, true, nullptr);
-        if (state->titleFont) {
-            SendDlgItemMessageW(dialog, IDC_ABOUT_NAME, WM_SETFONT, reinterpret_cast<WPARAM>(state->titleFont), TRUE);
-        }
+        followDpi(dialog, *state);
         SetDlgItemTextW(dialog, IDC_ABOUT_VERSION, L"Version " KURVA_VERSION_WSTRING);
         SetDlgItemTextW(dialog, IDC_ABOUT_SETTINGS_PATH, settings::filePath().c_str());
         dialogs::centerOnMouseMonitor(dialog);
+        if (dialogs::dpiOf(dialog) != state->dpi) {
+            followDpi(dialog, *state);  // Centering took it to a monitor with another scale.
+        }
         dialogs::registerOpen(dialog);
         ShowWindow(dialog, SW_SHOW);
         SetForegroundWindow(dialog);
@@ -151,6 +168,16 @@ INT_PTR CALLBACK dialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lPa
             return TRUE;
         }
         return FALSE;
+
+    case WM_DPICHANGED:
+        PostMessageW(dialog, dialogs::kAfterDpiChange, 0, 0);
+        return FALSE;  // Windows lays the dialog and its controls out for the new DPI itself.
+
+    case dialogs::kAfterDpiChange:
+        if (state) {
+            followDpi(dialog, *state);
+        }
+        return TRUE;
 
     case WM_DESTROY:
         dialogs::registerClosed(dialog);

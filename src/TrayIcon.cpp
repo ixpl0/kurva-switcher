@@ -123,12 +123,20 @@ bool TrayIcon::add() {
     fillTooltip(data);
     if (added_) {
         Shell_NotifyIconW(NIM_DELETE, &data);
+        added_ = false;
     }
-    added_ = Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
-    if (!added_) {
-        log::info(L"tray: the icon could not be added (error {})", GetLastError());
-        return false;
+    if (!Shell_NotifyIconW(NIM_ADD, &data)) {
+        // Right after logon the taskbar can be too busy to answer in time: NIM_ADD then reports
+        // a failure although the icon does get added. Changing it succeeds only if it is there.
+        const DWORD error = GetLastError();
+        if (!Shell_NotifyIconW(NIM_MODIFY, &data)) {
+            log::info(L"tray: the icon could not be added (error {})", error);
+            return false;
+        }
+        log::info(L"tray: adding the icon reported error {}, but it is there", error);
     }
+    added_ = true;
+    // Without this the clicks arrive in the old format, which the menu does not react to.
     data.uVersion = NOTIFYICON_VERSION_4;
     Shell_NotifyIconW(NIM_SETVERSION, &data);
     return true;

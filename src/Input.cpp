@@ -9,6 +9,10 @@ namespace kurva::input {
 
 namespace {
 
+// A virtual key that is not assigned to anything: no application reacts to it (AutoHotkey masks
+// Alt and Win with the same key).
+constexpr WORD kMaskKey = 0xE8;
+
 bool isExtendedKey(WORD virtualKey) {
     switch (virtualKey) {
     case VK_RCONTROL:
@@ -61,16 +65,26 @@ int releaseModifiers() {
         VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN,
     };
     std::vector<INPUT> inputs;
+    bool altOrWin = false;
     for (const WORD virtualKey : modifiers) {
         if (GetAsyncKeyState(virtualKey) & 0x8000) {
             inputs.push_back(keyEvent(virtualKey, true));
+            altOrWin = altOrWin || virtualKey == VK_LMENU || virtualKey == VK_RMENU || virtualKey == VK_LWIN ||
+                       virtualKey == VK_RWIN;
         }
     }
     if (inputs.empty()) {
         return 0;
     }
+    const int released = static_cast<int>(inputs.size());
+    if (altOrWin) {
+        // The window never sees the hotkey's own key (the hotkey takes it), so to Windows a
+        // release of Alt or Win right now looks like a tap of that key alone: Alt would open the
+        // window's menu bar and Win the Start menu. A key nobody uses in between prevents that.
+        inputs.insert(inputs.begin(), {keyEvent(kMaskKey, false), keyEvent(kMaskKey, true)});
+    }
     send(inputs);
-    return static_cast<int>(inputs.size());
+    return released;
 }
 
 bool sendCtrlChord(WORD virtualKey) {

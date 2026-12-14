@@ -13,7 +13,8 @@ namespace kurva::clipboard {
 // Opens the clipboard, retrying (and pumping messages meanwhile) until it succeeds or
 // the timeout expires; closes it on destruction. Pumping matters: while we own the
 // clipboard with delayed rendering, another application may be holding it open and
-// waiting for *our* WM_RENDERFORMAT answer.
+// waiting for *our* WM_RENDERFORMAT answer. A zero timeout makes one attempt and pumps
+// nothing, for callers that must not dispatch messages (a timer handler, say).
 class Lock {
 public:
     Lock(HWND owner, std::chrono::milliseconds timeout);
@@ -38,8 +39,37 @@ private:
 // and do not sync to other devices". The clipboard must be open.
 void addHistoryOptOut();
 
-// Reads CF_UNICODETEXT. nullopt if the clipboard could not be opened or holds no text.
-[[nodiscard]] std::optional<std::wstring> readUnicodeText(HWND owner, std::chrono::milliseconds timeout);
+struct Text {
+    std::wstring text;   // CF_UNICODETEXT; empty when the clipboard holds no text.
+    DWORD sequence = 0;  // The clipboard sequence number of the content the text was read from.
+};
+
+// Reads CF_UNICODETEXT. nullopt if the clipboard could not be opened. The sequence number is
+// taken while the clipboard is open: whoever wrote the content has closed the clipboard by then,
+// and closing it after a write changes the number once more.
+[[nodiscard]] std::optional<Text> readUnicodeText(HWND owner, std::chrono::milliseconds timeout);
+
+// The clipboard content a snapshot may be put back over: what a conversion left there, never
+// what somebody copied since.
+struct Content {
+    // Content our own window put there. It is ours until somebody empties the clipboard, which
+    // makes them the owner; formats added without emptying it (the late part of a copy we asked
+    // for, say) do not make it anybody else's.
+    HWND owner = nullptr;
+    // Content of somebody else (owner null), such as the copy Ctrl+C made: the clipboard
+    // sequence number it had. Any change since counts as new content.
+    DWORD sequence = 0;
+
+    // Whether the clipboard still holds this content. Ask while the clipboard is open: then
+    // nobody can change it before the answer is used.
+    [[nodiscard]] bool isCurrent() const;
+};
+
+enum class RestoreResult {
+    Restored,  // The clipboard holds the snapshot again.
+    Busy,      // The clipboard could not be opened or emptied; nothing was touched.
+    Replaced,  // The clipboard holds new content now; it was left alone.
+};
 
 // A private copy of everything on the clipboard that can be put back later.
 class Snapshot {
@@ -58,10 +88,10 @@ public:
     [[nodiscard]] bool captured() const noexcept { return captured_; }
     [[nodiscard]] size_t formatCount() const noexcept { return entries_.size(); }
 
-    // Puts the copy back. When requiredOwner is not null, nothing is touched unless that
-    // window still owns the clipboard (somebody else may have copied something meanwhile).
-    // Returns true when the clipboard now holds the snapshot.
-    bool restore(HWND owner, HWND requiredOwner, std::chrono::milliseconds timeout);
+    // Puts the copy back, but only over `content`: if the clipboard holds anything else by now,
+    // somebody copied it after the snapshot was taken and it stays. The snapshot is used up
+    // once it is restored; after Busy or Replaced it is still there.
+    RestoreResult restore(HWND owner, const Content& content, std::chrono::milliseconds timeout);
 
 private:
     struct Entry {

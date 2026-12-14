@@ -12,7 +12,9 @@ text in the other keyboard layout (C++20, MSVC, Visual Studio 2022 solution
 an ini file next to the exe (`src/Settings.cpp`); the registry is used for
 the autostart `Run` entry only. The version number lives in
 `include/Version.h`: `Resource.rc` turns it into the VERSIONINFO resource and
-the About dialog shows it. `Resource.rc` is UTF-16LE with a BOM and CRLF line
+the About dialog shows it. DPI awareness (per-monitor v2) is declared in
+`kurva-switcher.manifest`, merged into the embedded manifest; the project's
+own *DPI Awareness* setting stays off so that the two do not clash. `Resource.rc` is UTF-16LE with a BOM and CRLF line
 endings; rewrite it with a script that keeps that encoding (plain `sed` or a
 heredoc turns it into UTF-8 and the resource compiler chokes). UI strings are
 English. `kurva.ico` is generated: `python tools/icon_frames.py kurva.ico`

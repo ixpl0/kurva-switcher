@@ -100,6 +100,16 @@ void expectTrue(const char* label, bool condition) {
 
 }  // namespace
 
+void expectWord(const char* label, std::wstring_view text, bool complete, size_t expected) {
+    ++checks;
+    const size_t actual = kurva::lastWordLength(text, complete);
+    if (actual != expected) {
+        ++failures;
+        std::printf("FAIL %s\n  text:     %s(complete=%d)\n  expected: %zu\n  actual:   %zu\n", label,
+                    codePoints(text).c_str(), complete ? 1 : 0, expected, actual);
+    }
+}
+
 int main() {
     expectTrue("the fixtures describe the same keys", us.size() == ru.size() && us.size() == uk.size() && us.size() == de.size());
 
@@ -183,6 +193,27 @@ int main() {
 
     // An active layout the converter does not know is ignored.
     expect(russian, "unknown active layout", L"ghbdtn", LayoutIndex{7}, L"привет", kRu);
+
+    // Nothing selected: the word before the caret, with the spaces after it.
+    expectWord("word: the whole text", L"ghbdtn", true, 6);
+    expectWord("word: the last of several", L"hello ghbdtn", true, 6);
+    expectWord("word: spaces after it come along", L"hello ghbdtn  ", true, 8);
+    expectWord("word: a tab after it comes along", L"ghbdtn\t", true, 7);
+    expectWord("word: punctuation on letter keys belongs to it", L"z k.,k. ns,", true, 3);
+    expectWord("word: after a no-break space", L"100 he,ktq", true, 6);
+    expectWord("word: on the caret's line only", L"first\nghbdtn", true, 6);
+    expectWord("word: windows line breaks", L"first\r\nghbdtn ", true, 7);
+    expectWord("word: none after a line break", L"ghbdtn\n", true, 0);
+    expectWord("word: none after a line break and spaces", L"ghbdtn\r\n  ", true, 0);
+    expectWord("word: none in an empty text", L"", true, 0);
+    expectWord("word: none in spaces", L"   ", true, 0);
+    expectWord("word: cut text, the word inside it", L"abc def", false, 3);
+    expectWord("word: cut text, the word may go on before it", L"abcdef", false, 0);
+    expectWord("word: cut text, spaces after a word that reaches the cut", L"abc  ", false, 0);
+    expectWord("word: cut text, spaces after a whole word", L"x abc  ", false, 5);
+    // Two UTF-16 units on Windows, one wchar_t where it is 32 bits wide (g++ on Linux).
+    expectWord("word: an emoji is part of it", L"ok \U0001F600ghbdtn", true,
+               std::wstring_view(L"\U0001F600ghbdtn").size());
 
     std::printf("%d check(s), %d failure(s)\n", checks, failures);
     return failures == 0 ? 0 : 1;
